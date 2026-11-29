@@ -1,5 +1,6 @@
 import type { Metadata, Viewport } from 'next'
 import { Outfit } from 'next/font/google'
+import { cookies } from 'next/headers'
 import type { ReactNode } from 'react'
 import './globals.css'
 import './toops.css'
@@ -7,6 +8,7 @@ import './chat.css'
 import { AuthDialog } from '@/components/auth/auth-dialog'
 import { ChatDock } from '@/components/chat/chat-dock'
 import { SettingsDialog } from '@/components/settings/settings-dialog'
+import { SESSION_COOKIE } from '@/lib/auth/session'
 import { FloatingActions } from './_components/floating-actions'
 import { MobileNav } from './_components/mobile-nav'
 import { SiteHeader } from './_components/site-header'
@@ -38,13 +40,15 @@ export const viewport: Viewport = {
   themeColor: '#080d17',
 }
 
-export default function RootLayout({ children }: Readonly<{ children: ReactNode }>) {
+export default async function RootLayout({ children }: Readonly<{ children: ReactNode }>) {
+  const signedIn = (await cookies()).has(SESSION_COOKIE)
+
   return (
     <html lang="en">
       <body className={`${outfit.className} min-h-dvh bg-[var(--t-bg)] text-slate-100 antialiased`}>
         <SiteHeader />
         {children}
-        <MobileNav />
+        <MobileNav signedIn={signedIn} />
         <FloatingActions />
         <ChatDock />
         <AuthDialog />

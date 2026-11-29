@@ -179,7 +179,7 @@ export function AccountNav({
           aria-haspopup="menu"
           aria-expanded={menu === 'profile'}
           onClick={() => setMenu(menu === 'profile' ? null : 'profile')}
-          className="flex h-[43px] cursor-pointer items-center gap-1.5 rounded-[10px] bg-[var(--t-surface-2)] pl-1 pr-2 text-white transition hover:bg-[var(--t-surface-3)]"
+          className="hidden h-[43px] cursor-pointer items-center gap-1.5 rounded-[10px] bg-[var(--t-surface-2)] pl-1 pr-2 text-white transition hover:bg-[var(--t-surface-3)] lg:flex"
         >
           {imageUrl ? (
             // eslint-disable-next-line @next/next/no-img-element
