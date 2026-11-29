@@ -43,8 +43,16 @@ model User {
   xpStreak        Int       @default(0)
   xpLastClaimedAt DateTime?
 
+  /// Public affiliate code. Generated the first time the user opens /affiliates.
+  referralCode String? @unique
+  referredById String?
+  referredBy   User?   @relation("UserReferrals", fields: [referredById], references: [id], onDelete: SetNull)
+  referrals    User[]  @relation("UserReferrals")
+
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
+
+  @@index([referredById])
 
   platformWallet    PlatformWallet?
   sessions          Session[]
@@ -66,6 +74,10 @@ model User {
   chatMessages     ChatMessage[]
   chatTipsSent     ChatTip[]     @relation("ChatTipFrom")
   chatTipsReceived ChatTip[]     @relation("ChatTipTo")
+
+  rewardRedemptions RewardRedemption[]
+  referralBonuses   ReferralBonus[]  @relation("ReferralBonusReferrer")
+  referralSource    ReferralBonus?   @relation("ReferralBonusReferred")
 
   @@index([activeMatchId])
   @@index([activeMinesMatchId])
@@ -651,4 +663,36 @@ model RouletteBet {
 
   @@unique([roundId, userId])
   @@index([userId, createdAt])
+}
+
+// ──────────────────────────────────────────────────────────
+// Rewards + affiliates
+// ──────────────────────────────────────────────────────────
+
+/// One XP → PUSD redemption from the rewards page. Mirrors the ledger entry
+/// so the shop history survives independently of balance movements.
+model RewardRedemption {
+  id         String   @id @default(cuid())
+  userId     String
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  rewardId   String
+  xpSpent    Int
+  pusdAmount BigInt
+  createdAt  DateTime @default(now())
+
+  @@index([userId, createdAt])
+}
+
+/// XP paid to a referrer for one successful signup. The unique referredUser
+/// column makes attribution idempotent.
+model ReferralBonus {
+  id             String   @id @default(cuid())
+  referrerId     String
+  referrer       User     @relation("ReferralBonusReferrer", fields: [referrerId], references: [id], onDelete: Cascade)
+  referredUserId String   @unique
+  referredUser   User     @relation("ReferralBonusReferred", fields: [referredUserId], references: [id], onDelete: Cascade)
+  xp             Int
+  createdAt      DateTime @default(now())
+
+  @@index([referrerId, createdAt])
 }

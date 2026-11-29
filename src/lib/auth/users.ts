@@ -3,6 +3,7 @@ import 'server-only'
 import type { User } from '@prisma/client'
 import { Prisma } from '@prisma/client'
 import { prisma } from '@/lib/db'
+import { attributeReferralFromCookie } from '@/lib/affiliates'
 import { ensurePlatformWallet } from '@/lib/wallet/platform-wallet'
 import type { TelegramUser } from './telegram'
 
@@ -24,6 +25,7 @@ export async function ensureTelegramUser(telegram: TelegramUser): Promise<User> 
     },
   })
 
+  await attributeReferralFromCookie(user.id)
   await ensurePlatformWallet(user.id)
   return user
 }
@@ -38,6 +40,7 @@ export async function ensureBchUser(address: string): Promise<User> {
     },
   })
 
+  await attributeReferralFromCookie(user.id)
   await ensurePlatformWallet(user.id)
   return user
 }
