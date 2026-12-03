@@ -67,6 +67,7 @@ model User {
   dualWins          DualMatch[]        @relation("DualWinner")
   pocketDicePlayers PocketDicePlayer[]
   rouletteBets      RouletteBet[]
+  kenoPlayers       KenoPlayer[]
 
   minesTickets      MinesTicket[]
   minesMatchPlayers MinesMatchPlayer[]
@@ -689,6 +690,83 @@ model RouletteBet {
 
   @@unique([roundId, userId])
   @@index([userId, createdAt])
+}
+
+// ──────────────────────────────────────────────────────────
+// Keno (shared-table numbers draw)
+// ──────────────────────────────────────────────────────────
+
+enum KenoRoomStatus {
+  /// Open for joins and picks. Locks at `locksAt`.
+  WAITING
+  /// The 20-number draw ran and prizes were paid.
+  SETTLED
+  /// Never locked with two players; every buy-in was refunded.
+  CANCELLED
+}
+
+/// One multiplayer Keno room. Every player locks the same buy-in, picks the
+/// same number of spots, and is scored against one shared 20-of-80 draw.
+model KenoRoom {
+  id     String         @id @default(cuid())
+  status KenoRoomStatus @default(WAITING)
+
+  /// Fixed buy-in and spot count for the room.
+  stakePusd BigInt
+  spotCount Int
+  maxPlayers Int
+  /// Platform fee in basis points, snapshotted when the room is created.
+  feeBps    Int    @default(100)
+  /// Sum of every buy-in.
+  potPusd   BigInt @default(0)
+  /// Platform fee taken at settlement.
+  feePusd   BigInt @default(0)
+  /// potPusd - feePusd, paid to the ranked winners.
+  prizePoolPusd BigInt @default(0)
+
+  /// The 20 drawn numbers, ascending. Empty while the room is open.
+  draw Int[] @default([])
+
+  /// Published before the lock; revealed after the room settles.
+  serverSeed     String
+  serverSeedHash String
+
+  /// When joins and picks stop and the draw runs.
+  locksAt   DateTime
+  lockedAt  DateTime?
+  endedAt   DateTime?
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+
+  players KenoPlayer[]
+
+  @@index([status, locksAt])
+  @@index([status, endedAt])
+  @@index([createdAt])
+}
+
+model KenoPlayer {
+  id     String   @id @default(cuid())
+  roomId String
+  room   KenoRoom @relation(fields: [roomId], references: [id], onDelete: Cascade)
+  userId String
+  user   User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  /// Chosen spots, 1-80. Hidden from other players until the room settles.
+  picks Int[] @default([])
+  /// True when the server filled missing picks from the committed seed.
+  autoPicked Boolean @default(false)
+
+  score      Int    @default(0)
+  /// Competition rank, 1-based. Null while the room is open.
+  rank       Int?
+  payoutPusd BigInt @default(0)
+
+  createdAt DateTime @default(now())
+
+  @@unique([roomId, userId])
+  @@index([userId, createdAt])
+  @@index([roomId, score])
 }
 
 // ──────────────────────────────────────────────────────────

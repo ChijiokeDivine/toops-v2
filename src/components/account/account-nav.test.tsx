@@ -41,7 +41,7 @@ describe('AccountNav', () => {
     expect(screen.getByRole('dialog', { name: 'Wallet' })).toBeInTheDocument()
     expect(screen.getByRole('tab', { name: 'Wallet' })).toBeInTheDocument()
     expect(screen.getByRole('tab', { name: 'Withdraw' })).toBeInTheDocument()
-    expect(screen.getByText('Deposit address')).toBeInTheDocument()
+    expect(screen.getByText('Deposit addresses')).toBeInTheDocument()
     expect(screen.getByText('bchtest:qtestaddress')).toBeInTheDocument()
     expect(screen.getByText('1234.56')).toBeInTheDocument()
   })

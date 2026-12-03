@@ -6,7 +6,7 @@ import { GameCard } from '../_components/originals-row'
 export const metadata: Metadata = {
   title: 'Multiplayer - toops',
   description:
-    'Shared-table games. Pocket Dice shares one pot between 2-10 players; Roulette shares one pool with everyone on the winning colour.',
+    'Shared-table games. Pocket Dice shares one pot between 2-10 players; Roulette shares one pool with everyone on the winning colour; Keno ranks every player against one 20-of-80 draw.',
 }
 
 export default function MultiplayerPage() {

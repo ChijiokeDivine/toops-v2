@@ -69,7 +69,7 @@ export const ORIGINALS: Game[] = [
 
 /** The Toops Originals that make up each home page category. */
 const CATEGORY_GAMES: Record<Category['slug'], string[]> = {
-  multiplayer: ['pocket-dice', 'roulette'],
+  multiplayer: ['pocket-dice', 'roulette', 'keno'],
   dual: ['mines', 'crash'],
 }
 

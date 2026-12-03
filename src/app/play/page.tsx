@@ -7,6 +7,7 @@ export const dynamic = 'force-dynamic'
 
 const MINES_ROUTE = '/originals/mines'
 const DUAL_ROUTE = '/originals/crash'
+const KENO_ROUTE = '/originals/keno'
 /** Where a player lands when they have nothing already in flight. */
 const LOBBY_ROUTE = '/multiplayer'
 
@@ -32,13 +33,17 @@ const DUAL_ACTIVE: DualMatchStatus[] = [
 async function resumableRoute(userId: string): Promise<string | null> {
   const now = new Date()
 
-  const [minesTicket, dualTicket, user] = await Promise.all([
+  const [minesTicket, dualTicket, kenoRoom, user] = await Promise.all([
     prisma.minesTicket.findFirst({
       where: { userId, expiresAt: { gt: now } },
       select: { id: true },
     }),
     prisma.dualTicket.findFirst({
       where: { userId, expiresAt: { gt: now } },
+      select: { id: true },
+    }),
+    prisma.kenoPlayer.findFirst({
+      where: { userId, room: { status: 'WAITING', locksAt: { gt: now } } },
       select: { id: true },
     }),
     prisma.user.findUnique({
@@ -49,6 +54,7 @@ async function resumableRoute(userId: string): Promise<string | null> {
 
   if (minesTicket) return MINES_ROUTE
   if (dualTicket) return DUAL_ROUTE
+  if (kenoRoom) return KENO_ROUTE
 
   const [minesMatch, dualMatch] = await Promise.all([
     user?.activeMinesMatchId

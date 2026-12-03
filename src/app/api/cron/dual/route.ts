@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server'
 import { advanceOpenMatches, refundExpiredEscrows } from '@/lib/dual/engine'
+import { advanceDueKenoRooms } from '@/lib/keno/engine'
 import { refundExpiredEscrows as refundMinesEscrows } from '@/lib/mines/engine'
 
 export const runtime = 'nodejs'
@@ -15,8 +16,9 @@ function authorized(request: Request): boolean {
 }
 
 /**
- * Advances open Dual Crash matches and refunds expired queue tickets.
- * Safe to call frequently; every transition is idempotent.
+ * Advances open Dual Crash matches, refunds expired queue tickets, and
+ * settles or refunds Keno rooms whose lock time has passed. Safe to call
+ * frequently; every transition is idempotent.
  */
 export async function GET(request: Request) {
   if (!process.env.CRON_SECRET) {
@@ -30,7 +32,14 @@ export async function GET(request: Request) {
     const advanced = await advanceOpenMatches()
     const escrowRefunds = await refundExpiredEscrows()
     const minesEscrowRefunds = await refundMinesEscrows()
-    return NextResponse.json({ ok: true, advanced, escrowRefunds, minesEscrowRefunds })
+    const kenoAdvanced = await advanceDueKenoRooms()
+    return NextResponse.json({
+      ok: true,
+      advanced,
+      escrowRefunds,
+      minesEscrowRefunds,
+      kenoAdvanced,
+    })
   } catch (error) {
     console.error('dual cron failed', error)
     return NextResponse.json({ error: 'Dual maintenance failed.' }, { status: 500 })

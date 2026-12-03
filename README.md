@@ -1,6 +1,6 @@
 # toops
 
-Bitcoin Cash betting platform built for **BCH BLAZE 2026**. Four provably fair PvP games staked in **PUSD** (a BCH CashToken), backed by a custodial HD wallet with on-chain deposits, withdrawals, and CashScript escrow. Development targets **chipnet**.
+Bitcoin Cash betting platform built for **BCH BLAZE 2026**. Five provably fair PvP games staked in **PUSD** (a BCH CashToken), backed by a custodial HD wallet with on-chain deposits, withdrawals, and CashScript escrow. Development targets **chipnet**.
 
 One Next.js 16 app — UI, API routes, and game engines in a single project. There is no separate backend server.
 
@@ -27,11 +27,11 @@ One Next.js 16 app — UI, API routes, and game engines in a single project. The
 | Roulette | `/originals/roulette` | Shared pool, 15 slots (7 red / 7 black / 1 green) |
 | Mines Duel | `/originals/mines` | Real-time 1v1, shared 35-tile board |
 | Crash (Dual) | `/originals/crash` | Real-time 1v1 multiplier race |
-| Rando | `/originals/rando` | Coming-soon placeholder |
+| Keno | `/originals/keno` | Shared-table 20-of-80 number draw, 2-20 players |
 
-Catalogue pages are `/multiplayer` (Pocket Dice, Roulette) and `/dual` (Mines, Crash). `/play` drops a player back into whatever they already have in flight — a queued ticket or an open match — and otherwise lands on `/multiplayer`.
+Catalogue pages are `/multiplayer` (Pocket Dice, Roulette, Keno) and `/dual` (Mines, Crash). `/play` drops a player back into whatever they already have in flight — a queued ticket or an open match — and otherwise lands on `/multiplayer`.
 
-Stakes are **0.20 – 1,000.00 PUSD** across every game. Mines and Crash withhold a **1% platform fee**; payouts are credited in the same Postgres transaction that writes the ledger entry.
+Stakes are **0.20 – 1,000.00 PUSD** across every game. Mines, Crash and Keno withhold a **1% platform fee**; payouts are credited in the same Postgres transaction that writes the ledger entry.
 
 ## Requirements
 
