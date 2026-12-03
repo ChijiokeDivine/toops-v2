@@ -48,8 +48,8 @@ export const ORIGINALS: Game[] = [
     image: '/images/roullete.png',
   },
   {
-    slug: 'rando',
-    name: 'Rando',
+    slug: 'keno',
+    name: 'Keno',
     gradient: 'linear-gradient(180deg,#2a0626 0%,#c0278f 45%,#ff63c8 100%)',
     image: '/images/rando1.webp',
   },

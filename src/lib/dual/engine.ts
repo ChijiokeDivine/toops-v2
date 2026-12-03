@@ -1,5 +1,6 @@
 import 'server-only'
 
+import { randomBytes } from 'node:crypto'
 import type { Prisma } from '@prisma/client'
 import { prisma } from '@/lib/db'
 import { formatPusdUnits, pusdUnitsToSats } from '@/lib/pusd'
@@ -25,6 +26,7 @@ import {
   DUAL_MAX_DISPUTE_REASON_LENGTH,
   DUAL_MAX_STAKE_PUSD,
   DUAL_MIN_STAKE_PUSD,
+  DUAL_PRIVATE_LOBBY_TTL_MS,
   DUAL_QUEUE_TTL_MS,
   DUAL_READY_TIMEOUT_MS,
 } from './config'
@@ -106,6 +108,34 @@ function matchLockKey(matchId: string): string {
 }
 
 const MATCHMAKING_LOCK = 'dual:matchmaking'
+
+const INVITE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
+
+function generateInviteCode(length = 8): string {
+  const bytes = randomBytes(length)
+  let code = ''
+  for (let index = 0; index < length; index++) {
+    code += INVITE_ALPHABET[bytes[index]! % INVITE_ALPHABET.length]
+  }
+  return code
+}
+
+function assertStake(stakePusd: bigint): void {
+  if (stakePusd < DUAL_MIN_STAKE_PUSD) {
+    throw new DualError(
+      `Minimum stake is ${formatPusdUnits(DUAL_MIN_STAKE_PUSD)} PUSD.`,
+      400,
+      'STAKE_TOO_LOW',
+    )
+  }
+  if (stakePusd > DUAL_MAX_STAKE_PUSD) {
+    throw new DualError(
+      `Maximum stake is ${formatPusdUnits(DUAL_MAX_STAKE_PUSD)} PUSD.`,
+      400,
+      'STAKE_TOO_HIGH',
+    )
+  }
+}
 
 // ── small helpers ───────────────────────────────────────────
 
@@ -233,6 +263,13 @@ export async function joinQueue(
       await refundTicketWithinTx(tx, existingTicket)
     }
 
+    const existingLobby = await tx.dualPrivateLobby.findFirst({
+      where: { hostUserId: userId, status: 'OPEN' },
+    })
+    if (existingLobby) {
+      await refundPrivateLobbyWithinTx(tx, existingLobby, 'CANCELLED')
+    }
+
     const clientSeed = user.clientSeed ?? (await ensureClientSeed(tx, userId))
 
     const debited = await tx.user.updateMany({
@@ -349,6 +386,249 @@ export async function leaveQueue(userId: string): Promise<void> {
   })
 }
 
+// ── private lobbies ─────────────────────────────────────────
+
+async function refundPrivateLobbyWithinTx(
+  tx: Tx,
+  lobby: { id: string; hostUserId: string; stakePusd: bigint },
+  status: 'CANCELLED' | 'EXPIRED',
+): Promise<void> {
+  const claimed = await tx.dualPrivateLobby.updateMany({
+    where: { id: lobby.id, status: 'OPEN' },
+    data: { status },
+  })
+  if (claimed.count !== 1) return
+
+  await tx.user.update({
+    where: { id: lobby.hostUserId },
+    data: { balancePusd: { increment: lobby.stakePusd } },
+  })
+
+  await recordLedger(tx, {
+    userId: lobby.hostUserId,
+    kind: 'ADJUSTMENT',
+    amountPusd: lobby.stakePusd,
+    reference: `dual:private-refund:${lobby.id}`,
+    metadata: {
+      reason: status === 'EXPIRED' ? 'private-lobby-expired' : 'private-lobby-cancelled',
+      stakePusd: lobby.stakePusd.toString(),
+    },
+  })
+}
+
+async function expirePrivateLobbiesWithinTx(tx: Tx, now: Date): Promise<void> {
+  const expired = await tx.dualPrivateLobby.findMany({
+    where: { status: 'OPEN', expiresAt: { lte: now } },
+    select: { id: true, hostUserId: true, stakePusd: true },
+  })
+  for (const lobby of expired) {
+    await refundPrivateLobbyWithinTx(tx, lobby, 'EXPIRED')
+  }
+}
+
+async function expirePrivateLobbyForUser(userId: string): Promise<void> {
+  const lobby = await prisma.dualPrivateLobby.findFirst({
+    where: { hostUserId: userId, status: 'OPEN' },
+  })
+  if (!lobby || lobby.expiresAt > new Date()) return
+
+  await runTx(async (tx) => {
+    await acquireLock(tx, MATCHMAKING_LOCK)
+    const fresh = await tx.dualPrivateLobby.findUnique({ where: { id: lobby.id } })
+    if (!fresh || fresh.status !== 'OPEN' || fresh.expiresAt > new Date()) return
+    await refundPrivateLobbyWithinTx(tx, fresh, 'EXPIRED')
+  })
+}
+
+/** Locks the host's stake and opens an invite-only lobby. */
+export async function createPrivateLobby(
+  userId: string,
+  stakePusd: bigint,
+): Promise<{ code: string; lobbyId: string }> {
+  assertStake(stakePusd)
+
+  return runTx(async (tx) => {
+    await acquireLock(tx, MATCHMAKING_LOCK)
+    const now = new Date()
+
+    await expirePrivateLobbiesWithinTx(tx, now)
+    await expireTicketsWithinTx(tx, now)
+
+    const user = await tx.user.findUnique({
+      where: { id: userId },
+      select: { id: true, clientSeed: true, activeMatchId: true },
+    })
+    if (!user) throw new DualError('User not found.', 404, 'USER_NOT_FOUND')
+
+    if (user.activeMatchId) {
+      const active = await tx.dualMatch.findUnique({
+        where: { id: user.activeMatchId },
+        select: { id: true, status: true, rematchDeclinedAt: true },
+      })
+      if (active && !TERMINAL.has(active.status)) {
+        throw new DualError('Finish your current match first.', 409, 'ACTIVE_MATCH')
+      }
+      await tx.user.update({ where: { id: userId }, data: { activeMatchId: null } })
+      if (active && active.status === 'SETTLED' && !active.rematchDeclinedAt) {
+        await tx.dualMatch.update({
+          where: { id: active.id },
+          data: { rematchDeclinedAt: now },
+        })
+      }
+    }
+
+    const existing = await tx.dualPrivateLobby.findFirst({
+      where: { hostUserId: userId, status: 'OPEN' },
+    })
+    if (existing) {
+      if (existing.stakePusd === stakePusd && existing.expiresAt > now) {
+        return { code: existing.code, lobbyId: existing.id }
+      }
+      await refundPrivateLobbyWithinTx(tx, existing, 'CANCELLED')
+    }
+
+    const ticket = await tx.dualTicket.findUnique({ where: { userId } })
+    if (ticket) await refundTicketWithinTx(tx, ticket)
+
+    const lobby = await tx.dualPrivateLobby.create({
+      data: {
+        code: generateInviteCode(),
+        hostUserId: userId,
+        stakePusd,
+        expiresAt: new Date(now.getTime() + DUAL_PRIVATE_LOBBY_TTL_MS),
+      },
+    })
+
+    const debited = await tx.user.updateMany({
+      where: { id: userId, balancePusd: { gte: stakePusd } },
+      data: { balancePusd: { decrement: stakePusd } },
+    })
+    if (debited.count !== 1) {
+      throw new DualError('Insufficient PUSD balance.', 409, 'INSUFFICIENT_BALANCE')
+    }
+
+    await recordLedger(tx, {
+      userId,
+      kind: 'BET',
+      amountPusd: -stakePusd,
+      reference: `dual:private:${lobby.id}`,
+      metadata: { stakePusd: stakePusd.toString(), privateLobby: true },
+    })
+
+    return { code: lobby.code, lobbyId: lobby.id }
+  })
+}
+
+/** Locks the joiner's stake and starts the match behind an invite code. */
+export async function joinPrivateLobby(
+  userId: string,
+  rawCode: string,
+): Promise<{ matchId: string }> {
+  const code = rawCode.trim().toUpperCase()
+  if (!code) throw new DualError('Invite link is invalid.', 400, 'INVALID_INVITE')
+
+  return runTx(async (tx) => {
+    await acquireLock(tx, MATCHMAKING_LOCK)
+    const now = new Date()
+
+    await expirePrivateLobbiesWithinTx(tx, now)
+    await expireTicketsWithinTx(tx, now)
+
+    const lobby = await tx.dualPrivateLobby.findUnique({ where: { code } })
+    if (!lobby || lobby.status !== 'OPEN' || lobby.expiresAt <= now) {
+      throw new DualError('This invite link is no longer active.', 404, 'INVALID_INVITE')
+    }
+    if (lobby.hostUserId === userId) {
+      throw new DualError('You are the host — share the link with a friend.', 409, 'OWN_INVITE')
+    }
+
+    const user = await tx.user.findUnique({
+      where: { id: userId },
+      select: { id: true, clientSeed: true, activeMatchId: true },
+    })
+    if (!user) throw new DualError('User not found.', 404, 'USER_NOT_FOUND')
+
+    if (user.activeMatchId) {
+      const active = await tx.dualMatch.findUnique({
+        where: { id: user.activeMatchId },
+        select: { id: true, status: true, rematchDeclinedAt: true },
+      })
+      if (active && !TERMINAL.has(active.status)) {
+        throw new DualError('Finish your current match first.', 409, 'ACTIVE_MATCH')
+      }
+      await tx.user.update({ where: { id: userId }, data: { activeMatchId: null } })
+      if (active && active.status === 'SETTLED' && !active.rematchDeclinedAt) {
+        await tx.dualMatch.update({
+          where: { id: active.id },
+          data: { rematchDeclinedAt: now },
+        })
+      }
+    }
+
+    const ticket = await tx.dualTicket.findUnique({ where: { userId } })
+    if (ticket) await refundTicketWithinTx(tx, ticket)
+
+    const host = await tx.user.findUnique({
+      where: { id: lobby.hostUserId },
+      select: { id: true, clientSeed: true },
+    })
+    if (!host) {
+      await refundPrivateLobbyWithinTx(tx, lobby, 'CANCELLED')
+      throw new DualError('The host is no longer available.', 409, 'HOST_UNAVAILABLE')
+    }
+
+    const hostClientSeed = host.clientSeed ?? (await ensureClientSeed(tx, host.id))
+    const joinerClientSeed = user.clientSeed ?? (await ensureClientSeed(tx, userId))
+
+    const debited = await tx.user.updateMany({
+      where: { id: userId, balancePusd: { gte: lobby.stakePusd } },
+      data: { balancePusd: { decrement: lobby.stakePusd } },
+    })
+    if (debited.count !== 1) {
+      throw new DualError('Insufficient PUSD balance.', 409, 'INSUFFICIENT_BALANCE')
+    }
+
+    const match = await createMatchWithinTx(tx, [
+      { userId: host.id, clientSeed: hostClientSeed, stakePusd: lobby.stakePusd },
+      { userId, clientSeed: joinerClientSeed, stakePusd: lobby.stakePusd },
+    ])
+
+    const claimed = await tx.dualPrivateLobby.updateMany({
+      where: { id: lobby.id, status: 'OPEN' },
+      data: { status: 'STARTED', matchId: match.id },
+    })
+    if (claimed.count !== 1) {
+      throw new DualError('This invite link is no longer active.', 409, 'INVALID_INVITE')
+    }
+
+    await recordLedger(tx, {
+      userId,
+      kind: 'BET',
+      amountPusd: -lobby.stakePusd,
+      reference: `dual:bet:${match.id}:${userId}`,
+      metadata: {
+        matchId: match.id,
+        stakePusd: lobby.stakePusd.toString(),
+        privateLobby: lobby.id,
+      },
+    })
+
+    return { matchId: match.id }
+  })
+}
+
+/** Cancels an open lobby and refunds the host. */
+export async function cancelPrivateLobby(userId: string): Promise<void> {
+  await runTx(async (tx) => {
+    await acquireLock(tx, MATCHMAKING_LOCK)
+    const lobby = await tx.dualPrivateLobby.findFirst({
+      where: { hostUserId: userId, status: 'OPEN' },
+    })
+    if (!lobby) return
+    await refundPrivateLobbyWithinTx(tx, lobby, 'CANCELLED')
+  })
+}
+
 // ── match creation ──────────────────────────────────────────
 
 async function createMatchWithinTx(
@@ -398,7 +678,12 @@ async function createMatchWithinTx(
     data: { activeMatchId: match.id },
   })
 
-  await provisionMatchEscrow(tx, match.id, entries.map((entry) => entry.userId), stakePusd)
+  await provisionMatchEscrow(
+    tx,
+    match.id,
+    entries.map((entry) => entry.userId),
+    stakePusd,
+  )
 
   return match
 }
@@ -642,13 +927,17 @@ export async function getDualState(userId: string): Promise<DualStateResponse> {
     await expireTicketForUser(userId).catch((error) => {
       console.error('[dual] ticket expiry failed', userId, error)
     })
+    await expirePrivateLobbyForUser(userId).catch((error) => {
+      console.error('[dual] private lobby expiry failed', userId, error)
+    })
   }
 
   // Only re-read the user when a phase change could have moved their balance.
   // When a match is active the ticket is always gone, so it does not need a
   // query either. The match view is fetched in parallel with the rest, which
   // saves several round-trips on a slow database link.
-  const [user, ticket, match] = await Promise.all([
+  const now = new Date()
+  const [user, ticket, privateLobby, match] = await Promise.all([
     // Without an active match, `expireTicketForUser` may have refunded a stake,
     // so the balance has to be re-read even when no phase changed.
     changed || !initial.activeMatchId
@@ -667,13 +956,15 @@ export async function getDualState(userId: string): Promise<DualStateResponse> {
     initial.activeMatchId
       ? Promise.resolve(null)
       : prisma.dualTicket.findUnique({ where: { userId } }),
+    prisma.dualPrivateLobby.findFirst({
+      where: { hostUserId: userId, status: 'OPEN', expiresAt: { gt: now } },
+    }),
     initial.activeMatchId ? loadMatchForView(initial.activeMatchId) : Promise.resolve(null),
   ])
 
   if (!user) throw new DualError('User not found.', 404, 'USER_NOT_FOUND')
 
   const clientSeed = user.clientSeed ?? (await ensureClientSeed(prisma, userId))
-  const now = new Date()
 
   return {
     serverNow: now.toISOString(),
@@ -688,6 +979,13 @@ export async function getDualState(userId: string): Promise<DualStateResponse> {
       ? {
           stakePusd: formatPusdUnits(ticket.stakePusd),
           expiresAt: ticket.expiresAt.toISOString(),
+        }
+      : null,
+    privateLobby: privateLobby
+      ? {
+          code: privateLobby.code,
+          stakePusd: formatPusdUnits(privateLobby.stakePusd),
+          expiresAt: privateLobby.expiresAt.toISOString(),
         }
       : null,
     match: match ? buildMatchView(match, userId, now) : null,
@@ -757,7 +1055,11 @@ export async function cashOut(
       if (match.crashMultiplierX100 == null) {
         throw new DualError('The round is not running.', 409, 'NOT_RUNNING')
       }
-      if (match.players.some((entry) => entry.userId !== userId && !isOnlineLite(entry.lastSeenAt, now))) {
+      if (
+        match.players.some(
+          (entry) => entry.userId !== userId && !isOnlineLite(entry.lastSeenAt, now),
+        )
+      ) {
         throw new DualError('The round is starting — try again in a moment.', 409, 'NOT_RUNNING')
       }
       crashAt = new Date(
@@ -946,7 +1248,10 @@ function isOnlineLite(lastSeenAt: Date, now: Date): boolean {
 async function holdCountdown(matchId: string, now: Date): Promise<boolean> {
   return runTx(async (tx) => {
     await acquireLock(tx, matchLockKey(matchId))
-    const match = await tx.dualMatch.findUnique({ where: { id: matchId }, select: { status: true } })
+    const match = await tx.dualMatch.findUnique({
+      where: { id: matchId },
+      select: { status: true },
+    })
     if (!match || match.status !== 'COUNTDOWN') return false
     const updated = await tx.dualMatch.updateMany({
       where: { id: matchId, status: 'COUNTDOWN' },
@@ -960,7 +1265,10 @@ async function holdCountdown(matchId: string, now: Date): Promise<boolean> {
 async function holdIntermission(matchId: string, now: Date): Promise<boolean> {
   return runTx(async (tx) => {
     await acquireLock(tx, matchLockKey(matchId))
-    const match = await tx.dualMatch.findUnique({ where: { id: matchId }, select: { status: true } })
+    const match = await tx.dualMatch.findUnique({
+      where: { id: matchId },
+      select: { status: true },
+    })
     if (!match || match.status !== 'INTERMISSION') return false
     const updated = await tx.dualMatch.updateMany({
       where: { id: matchId, status: 'INTERMISSION' },
@@ -1648,6 +1956,17 @@ export async function regenerateClientSeed(userId: string): Promise<string> {
       throw new DualError('Leave the queue before changing your client seed.', 409, 'SEED_LOCKED')
     }
 
+    const lobby = await tx.dualPrivateLobby.findFirst({
+      where: { hostUserId: userId, status: 'OPEN' },
+    })
+    if (lobby) {
+      throw new DualError(
+        'Close your private game before changing your client seed.',
+        409,
+        'SEED_LOCKED',
+      )
+    }
+
     const clientSeed = generateClientSeed()
     await tx.user.update({ where: { id: userId }, data: { clientSeed } })
     return clientSeed
@@ -1672,7 +1991,9 @@ export async function advanceOpenMatches(limit = 100): Promise<number> {
 
   await runTx(async (tx) => {
     await acquireLock(tx, MATCHMAKING_LOCK)
-    await expireTicketsWithinTx(tx, new Date())
+    const now = new Date()
+    await expireTicketsWithinTx(tx, now)
+    await expirePrivateLobbiesWithinTx(tx, now)
   })
 
   return open.length

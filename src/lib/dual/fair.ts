@@ -34,7 +34,7 @@ export type CrashResult = {
  * -> crash = 2^32 / (2^32 - h)
  *
  * Integer math avoids float drift. The result is floored to two decimals,
- * clamped to 1.01x minimum and 100,000x maximum.
+ * clamped to 3.00x minimum and 100,000x maximum.
  */
 export function computeCrash(
   serverSeed: string,

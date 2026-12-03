@@ -11,6 +11,9 @@ type StakePanelProps = {
   stake: string
   onStakeChange: (value: string) => void
   onJoin: () => void
+  onCreatePrivate: () => void
+  privateMode: boolean
+  onPrivateModeChange: (value: boolean) => void
   busy: boolean
   error: string | null
   signedIn?: boolean
@@ -39,6 +42,9 @@ export function StakePanel({
   stake,
   onStakeChange,
   onJoin,
+  onCreatePrivate,
+  privateMode,
+  onPrivateModeChange,
   busy,
   error,
   signedIn = true,
@@ -128,14 +134,42 @@ export function StakePanel({
           </div>
 
           {signedIn ? (
-            <button
-              type="button"
-              onClick={onJoin}
-              disabled={busy || validation != null}
-              className="mn-cta mt-4"
-            >
-              {busy ? 'Starting…' : 'Play'}
-            </button>
+            <>
+              <div className="mt-4 grid grid-cols-2 gap-2 rounded-xl bg-[#141b22] p-1">
+                <button
+                  type="button"
+                  onClick={() => onPrivateModeChange(false)}
+                  aria-pressed={!privateMode}
+                  className={`h-9 rounded-lg text-[12px] font-semibold transition ${
+                    privateMode
+                      ? 'text-white/55 hover:text-white'
+                      : 'bg-[#232d38] text-white shadow-sm'
+                  }`}
+                >
+                  Public game
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onPrivateModeChange(true)}
+                  aria-pressed={privateMode}
+                  className={`h-9 rounded-lg text-[12px] font-semibold transition ${
+                    privateMode
+                      ? 'bg-[#232d38] text-white shadow-sm'
+                      : 'text-white/55 hover:text-white'
+                  }`}
+                >
+                  Private link
+                </button>
+              </div>
+              <button
+                type="button"
+                onClick={privateMode ? onCreatePrivate : onJoin}
+                disabled={busy || validation != null}
+                className="mn-cta mt-3"
+              >
+                {busy ? 'Starting…' : privateMode ? 'Create private game' : 'Play'}
+              </button>
+            </>
           ) : (
             <AuthTrigger view="telegram" className="mn-cta mt-4">
               Sign in

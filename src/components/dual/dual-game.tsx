@@ -34,6 +34,8 @@ export function DualGame() {
   const [busy, setBusy] = useState<string | null>(null)
   const [notice, setNotice] = useState<Notice>(null)
   const [stake, setStake] = useState(() => formatPusdUnits(DUAL_DEFAULT_STAKE_PUSD))
+  const [privateMode, setPrivateMode] = useState(false)
+  const [origin, setOrigin] = useState('')
   // Estimated `serverNow - localNow`, corrected for the round-trip time of the
   // poll. Without this the rocket lags by the whole request latency (which can
   // be tens of seconds on a slow database link).
@@ -50,7 +52,12 @@ export function DualGame() {
   const readyKeyRef = useRef<string | null>(null)
   const previousRef = useRef<{ matchId?: string; status?: DualStatus; round?: number }>({})
   const tickRef = useRef<number | null>(null)
+  const inviteHandledRef = useRef(false)
   const { play } = useDualAudio()
+
+  useEffect(() => {
+    setOrigin(window.location.origin)
+  }, [])
 
   const refresh = useCallback(async (): Promise<DualStateResponse | null> => {
     try {
@@ -318,9 +325,30 @@ export function DualGame() {
     if (result) play('queue')
   }, [mutate, play, stake])
 
+  const createPrivate = useCallback(async () => {
+    const result = await mutate('/api/dual/private', 'POST', { stake }, 'private')
+    if (result) play('queue')
+  }, [mutate, play, stake])
+
   const cancelQueue = useCallback(async () => {
     await mutate('/api/dual/queue', 'DELETE', null, 'cancel-queue')
   }, [mutate])
+
+  const cancelPrivate = useCallback(async () => {
+    await mutate('/api/dual/private', 'DELETE', null, 'cancel-private')
+  }, [mutate])
+
+  useEffect(() => {
+    if (authRequired || loading || inviteHandledRef.current) return
+    const code = new URLSearchParams(window.location.search).get('private')
+    if (!code) return
+    if (state?.match || state?.privateLobby) return
+    inviteHandledRef.current = true
+    void (async () => {
+      const result = await mutate('/api/dual/private/join', 'POST', { code }, 'join-private')
+      if (result) setNotice({ tone: 'success', text: 'Joined the private game.' })
+    })()
+  }, [authRequired, loading, state, mutate])
 
   const cashout = useCallback(async () => {
     if (!match) return
@@ -404,10 +432,14 @@ export function DualGame() {
   }, [match, mutate])
 
   const historyKey = match ? `${match.id}:${match.status}:${match.round}` : 'idle'
-  const showLobby = !match && !state?.queue
+  const privateLobby = state?.privateLobby ?? null
+  const inviteUrl = privateLobby
+    ? `${origin}/originals/crash?private=${encodeURIComponent(privateLobby.code)}`
+    : null
+  const showLobby = !match && !state?.queue && !privateLobby
 
   return (
-    <div className="space-y-3">
+    <div className="space-y-5">
       {notice ? (
         <div
           role="status"
@@ -442,12 +474,13 @@ export function DualGame() {
             Retry
           </button>
         </div>
-      ) : state?.queue ? (
+      ) : state?.queue || privateLobby ? (
         <QueuePanel
-          stakePusd={state.queue.stakePusd}
-          expiresAt={state.queue.expiresAt}
-          onCancel={cancelQueue}
-          busy={busy === 'cancel-queue'}
+          stakePusd={state?.queue?.stakePusd ?? privateLobby?.stakePusd ?? '0.00'}
+          expiresAt={state?.queue?.expiresAt ?? privateLobby?.expiresAt ?? ''}
+          onCancel={privateLobby ? cancelPrivate : cancelQueue}
+          busy={busy === 'cancel-queue' || busy === 'cancel-private'}
+          inviteUrl={inviteUrl}
         />
       ) : showLobby ? (
         <StakePanel
@@ -455,21 +488,24 @@ export function DualGame() {
           stake={stake}
           onStakeChange={setStake}
           onJoin={join}
-          busy={busy === 'queue'}
+          onCreatePrivate={createPrivate}
+          privateMode={privateMode}
+          onPrivateModeChange={setPrivateMode}
+          busy={busy === 'queue' || busy === 'private'}
           error={null}
           signedIn={!authRequired && state != null}
           players={state?.match?.players.length ?? 1}
         />
       ) : match ? (
-        <section className="dual-card p-3 sm:p-4">
-          <div className="flex flex-wrap items-center justify-between gap-2 px-1">
-            <div className="flex items-center gap-2 text-[11px]">
-              <span className="rounded-md border border-white/[0.08] bg-white/[0.03] px-2 py-0.5 font-semibold text-white/65">
+        <section className="dual-card p-4 sm:p-6">
+          <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-3 px-0.5 sm:px-1">
+            <div className="flex flex-wrap items-center gap-2 text-[11px]">
+              <span className="rounded-md border border-white/[0.08] bg-white/[0.03] px-2 py-1 font-semibold text-white/65">
                 Round #{match.round}
               </span>
               <span className="text-[var(--t-muted)]">{usd(match.stakePusd)} each</span>
               {match.replayCount > 0 ? (
-                <span className="rounded-md border border-[#ffdf1a]/20 bg-[#ffdf1a]/10 px-2 py-0.5 text-[10px] font-semibold text-[#ffdf1a]">
+                <span className="rounded-md border border-[#ffdf1a]/20 bg-[#ffdf1a]/10 px-2 py-1 text-[10px] font-semibold text-[#ffdf1a]">
                   Replay {match.replayCount}
                 </span>
               ) : null}
@@ -477,7 +513,7 @@ export function DualGame() {
             <p className="text-[11px] font-semibold text-white/55">Pot {usd(match.potPusd)}</p>
           </div>
 
-          <div className="mt-2.5 grid gap-2.5 lg:grid-cols-[minmax(0,1fr)_210px]">
+          <div className="mt-4 grid gap-4 sm:mt-5 lg:grid-cols-[minmax(0,1fr)_260px] lg:gap-5">
             <div className="order-1 min-w-0">
               <div className="relative">
                 <CrashStage
@@ -523,7 +559,7 @@ export function DualGame() {
               </div>
 
               {match.status === 'INTERMISSION' ? (
-                <div className="mt-2.5 flex items-center justify-between gap-2 rounded-xl border border-[#ffdf1a]/20 bg-[#ffdf1a]/[0.06] px-3 py-2">
+                <div className="mt-4 flex items-center justify-between gap-2 rounded-xl border border-[#ffdf1a]/20 bg-[#ffdf1a]/[0.06] px-3 py-2.5">
                   <p className="text-[12px] font-bold text-[#ffdf1a]">
                     Both busted · replay in {secondsUntil(match.intermissionEndsAt, clockOffsetMs)}s
                   </p>
@@ -540,7 +576,7 @@ export function DualGame() {
                 </div>
               ) : null}
 
-              <div className="mt-2.5">
+              <div className="mt-4">
                 {locallyFlying ? (
                   <button
                     type="button"
@@ -549,7 +585,7 @@ export function DualGame() {
                     className={`dual-cashout gap-3 ${
                       canPressCashOut
                         ? 'mn-cta'
-                        : 'flex h-12 w-full items-center justify-center rounded-xl border border-white/[0.08] bg-white/[0.03] px-4 text-[14px] font-black uppercase tracking-[0.1em] text-white/45'
+                        : 'flex h-14 w-full items-center justify-center rounded-xl border border-white/[0.08] bg-white/[0.03] px-4 text-[14px] font-black uppercase tracking-[0.1em] text-white/45'
                     }`}
                   >
                     <span>
@@ -568,14 +604,14 @@ export function DualGame() {
                     ) : null}
                   </button>
                 ) : match.status === 'COUNTDOWN' ? (
-                  <div className="flex h-12 items-center justify-between rounded-xl border border-white/[0.07] bg-white/[0.025] px-4">
+                  <div className="flex h-14 items-center justify-between rounded-xl border border-white/[0.07] bg-white/[0.025] px-4">
                     <span className="text-[12px] font-bold text-white">Launching</span>
                     <span className="rounded-lg border border-[#00fa7f]/20 bg-[#00fa7f]/10 px-2 py-1 text-[10px] font-bold text-[#00fa7f]">
                       {Math.max(1, Math.ceil(((startsAtMs ?? localNowMs) - localNowMs) / 1_000))}s
                     </span>
                   </div>
                 ) : match.status === 'SETTLED' ? (
-                  <div className="flex h-12 items-center justify-between rounded-xl border border-white/[0.07] bg-white/[0.025] px-4">
+                  <div className="flex h-14 items-center justify-between rounded-xl border border-white/[0.07] bg-white/[0.025] px-4">
                     <span className="text-[12px] font-bold text-white">
                       {match.winnerUserId === selfId
                         ? `You won ${usd(match.payoutPusd)}`
@@ -594,7 +630,7 @@ export function DualGame() {
               </div>
             </div>
 
-            <div className="order-2 grid grid-cols-2 gap-2.5 lg:grid-cols-1 lg:content-start">
+            <div className="order-2 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-1 lg:content-start">
               {match.players.map((player) => (
                 <PlayerCard
                   key={player.userId}

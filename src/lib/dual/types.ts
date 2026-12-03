@@ -76,6 +76,12 @@ export type DualQueueView = {
   expiresAt: string
 }
 
+export type DualPrivateLobbyView = {
+  code: string
+  stakePusd: string
+  expiresAt: string
+}
+
 export type DualStateResponse = {
   serverNow: string
   user: {
@@ -86,6 +92,8 @@ export type DualStateResponse = {
     clientSeed: string
   }
   queue: DualQueueView | null
+  /** Set while the viewer hosts an open invite-only lobby. */
+  privateLobby: DualPrivateLobbyView | null
   match: DualMatchView | null
 }
 

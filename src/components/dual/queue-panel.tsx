@@ -8,6 +8,7 @@ type QueuePanelProps = {
   expiresAt: string
   onCancel: () => void
   busy: boolean
+  inviteUrl?: string | null
 }
 
 const AXIS_MAX = 8
@@ -17,8 +18,9 @@ const AXIS_MAX = 8
  * height) but the rocket's spot in the chart is replaced by the queue status:
  * stake locked, countdown and the refund action.
  */
-export function QueuePanel({ stakePusd, expiresAt, onCancel, busy }: QueuePanelProps) {
+export function QueuePanel({ stakePusd, expiresAt, onCancel, busy, inviteUrl }: QueuePanelProps) {
   const [now, setNow] = useState(() => Date.now())
+  const [copied, setCopied] = useState(false)
 
   useEffect(() => {
     const timer = window.setInterval(() => setNow(Date.now()), 1_000)
@@ -26,6 +28,18 @@ export function QueuePanel({ stakePusd, expiresAt, onCancel, busy }: QueuePanelP
   }, [])
 
   const remaining = Math.max(0, new Date(expiresAt).getTime() - now)
+  const isPrivate = Boolean(inviteUrl)
+
+  const copyInvite = async () => {
+    if (!inviteUrl) return
+    try {
+      await navigator.clipboard.writeText(inviteUrl)
+      setCopied(true)
+      window.setTimeout(() => setCopied(false), 2_000)
+    } catch {
+      setCopied(false)
+    }
+  }
 
   return (
     <section className="overflow-hidden rounded-xl border border-white/[0.04] bg-[#0c1116]">
@@ -38,7 +52,7 @@ export function QueuePanel({ stakePusd, expiresAt, onCancel, busy }: QueuePanelP
           </div>
 
           <span className="ml-auto text-[11px] font-semibold uppercase tracking-[0.08em] text-white/35">
-            Matchmaking
+            {isPrivate ? 'Private game' : 'Matchmaking'}
           </span>
         </div>
 
@@ -134,12 +148,30 @@ export function QueuePanel({ stakePusd, expiresAt, onCancel, busy }: QueuePanelP
           </div>
 
           {/* Queue status, centered on the board */}
-          <div className="relative z-10 flex flex-col items-center px-5 pb-6 text-center">
-            
-            <h2 className="mt-4 text-lg font-bold text-white sm:text-xl">Finding an opponent</h2>
-            <p className="mt-1 max-w-[240px] text-[12px] leading-relaxed text-[var(--t-muted)]">
-              You&apos;ll be paired with another player at the same stake.
+          <div className="relative z-10 flex w-full max-w-md flex-col items-center px-5 pb-6 text-center">
+            <h2 className="mt-4 text-lg font-bold text-white sm:text-xl">
+              {isPrivate ? 'Your private game is ready' : 'Finding an opponent'}
+            </h2>
+            <p className="mt-1 max-w-[280px] text-[12px] leading-relaxed text-[var(--t-muted)]">
+              {isPrivate
+                ? 'Share the link below. The first player to open it joins your game.'
+                : 'You\u2019ll be paired with another player at the same stake.'}
             </p>
+
+            {isPrivate && inviteUrl ? (
+              <div className="mt-4 flex w-full items-center gap-2 rounded-xl border border-white/[0.07] bg-[#070b13]/70 p-1.5 pl-3">
+                <span className="min-w-0 flex-1 truncate text-left text-[12px] text-white/75">
+                  {inviteUrl}
+                </span>
+                <button
+                  type="button"
+                  onClick={copyInvite}
+                  className="shrink-0 rounded-lg bg-[#00fa7f] px-3 py-2 text-[11px] font-bold text-[#04160c] transition hover:brightness-110"
+                >
+                  {copied ? 'Copied' : 'Copy link'}
+                </button>
+              </div>
+            ) : null}
 
             <div className="mt-4 flex items-center gap-2 rounded-xl border border-white/[0.07] bg-[#070b13]/70 px-3 py-2">
               <span className="h-2 w-2 animate-pulse rounded-full bg-[#00fa7f]" />
@@ -156,7 +188,7 @@ export function QueuePanel({ stakePusd, expiresAt, onCancel, busy }: QueuePanelP
               disabled={busy}
               className="mt-4 h-10 rounded-xl border border-white/[0.09] bg-white/[0.03] px-5 text-[12px] font-semibold text-white/75 transition hover:border-white/20 hover:bg-white/[0.06] disabled:opacity-50"
             >
-              {busy ? 'Cancelling…' : 'Cancel & refund'}
+              {busy ? 'Cancelling…' : isPrivate ? 'Close game & refund' : 'Cancel & refund'}
             </button>
           </div>
         </div>

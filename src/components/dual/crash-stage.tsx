@@ -287,13 +287,13 @@ export function CrashStage({
           <span className="text-[13px] font-semibold text-white">{statusLabel}</span>
         </div>
 
-        <div className="ml-auto flex flex-wrap items-center gap-2">
+        <div className="ml-auto flex w-full items-center gap-2 overflow-x-auto pb-0.5 sm:w-auto">
           {(history.length > 0 ? history : [0]).map((value, index) => {
             const hot = value >= 200
             return (
               <span
                 key={`${value}-${index}`}
-                className={`flex h-[30px] min-w-[60px] items-center justify-center rounded-full px-3 text-[14px] font-bold tabular-nums ${
+                className={`flex h-[30px] min-w-[60px] shrink-0 items-center justify-center rounded-full px-3 text-[14px] font-bold tabular-nums ${
                   value === 0
                     ? 'bg-[#252f3a] text-[#6f7a87]'
                     : hot

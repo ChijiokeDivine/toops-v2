@@ -24,7 +24,6 @@
     "db:deploy": "prisma migrate deploy",
     "db:deploy:local": "dotenv -e .env.local -- prisma migrate deploy",
     "db:studio": "dotenv -e .env.local -- prisma studio"
-    
   },
   "engines": {
     "node": ">=20.9.0"
@@ -32,7 +31,7 @@
   "dependencies": {
     "@bitauth/libauth": "3.1.0-next.8",
     "@mr-zwets/cauldron-swap-sdk": "^0.2.0",
-    "@prisma/client": "6.19.3",
+    "@prisma/client": "7.10.1",
     "@tailwindcss/postcss": "4.3.4",
     "@wizardconnect/core": "^0.2.5",
     "@wizardconnect/dapp": "^0.2.2",

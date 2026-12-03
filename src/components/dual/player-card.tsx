@@ -39,7 +39,7 @@ export function PlayerCard({ player, status, winnerUserId }: PlayerCardProps) {
 
   return (
     <div
-      className={`dual-player-card relative overflow-hidden rounded-2xl border p-3 transition-all ${
+      className={`dual-player-card relative overflow-hidden rounded-2xl border p-4 transition-all ${
         isWinner
           ? 'border-[#ffdf1a]/55 bg-[#ffdf1a]/[0.07] shadow-[0_0_34px_rgba(255,223,26,0.12)]'
           : player.isSelf
@@ -90,7 +90,7 @@ export function PlayerCard({ player, status, winnerUserId }: PlayerCardProps) {
         ) : null}
       </div>
 
-      <div className="relative mt-3 flex items-center gap-1.5">
+      <div className="relative mt-4 flex items-center gap-1.5">
         <span
           className={`h-1.5 w-1.5 rounded-full ${
             isWinner

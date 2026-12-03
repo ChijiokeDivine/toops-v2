@@ -24,8 +24,8 @@ export const DUAL_FEE_DIVISOR = 10_000n
 
 /** Hard cap: 100,000.00x. */
 export const DUAL_MAX_MULTIPLIER_X100 = 10_000_000
-/** Prevent instant no-play rounds; the fair formula can still produce 1.00x. */
-export const DUAL_MIN_MULTIPLIER_X100 = 101
+/** Rounds never crash below 3.00x; low fair-formula results are raised to this. */
+export const DUAL_MIN_MULTIPLIER_X100 = 300
 
 /**
  * Exponential rocket curve: m(t) = e^(k * seconds).
@@ -59,6 +59,8 @@ export const DUAL_LAUNCH_HOLD_MS = 45_000
 export const DUAL_INTERMISSION_MS = 6_000
 /** A queued ticket is refunded after this long without a match. */
 export const DUAL_QUEUE_TTL_MS = 5 * 60_000
+/** A private invite stays open this long before the host is refunded. */
+export const DUAL_PRIVATE_LOBBY_TTL_MS = 30 * 60_000
 
 /** Client polling cadence. */
 export const DUAL_POLL_RUNNING_MS = 400
