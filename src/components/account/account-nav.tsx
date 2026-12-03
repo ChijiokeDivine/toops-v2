@@ -4,7 +4,6 @@ import Link from 'next/link'
 import { useRouter } from 'next/navigation'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import {
-  BellIcon,
   ChevronDownIcon,
   LogoutIcon,
   SettingsIcon,
@@ -32,7 +31,7 @@ type AccountNavProps = {
   minimumWithdrawalPusd: string
 }
 
-type MenuName = 'profile' | 'notifications' | null
+type MenuName = 'profile' | null
 
 const XP_PER_LEVEL = 500
 
@@ -141,36 +140,16 @@ export function AccountNav({
         )}
       </Link>
 
-      <div className="relative">
-        <button
-          type="button"
-          aria-label="Notifications"
-          aria-haspopup="dialog"
-          aria-expanded={menu === 'notifications'}
-          onClick={() => setMenu(menu === 'notifications' ? null : 'notifications')}
-          className={iconButton}
-        >
-          <BellIcon className="h-[21px] w-[21px]" />
-        </button>
-
-        {menu === 'notifications' && (
-          <div
-            role="dialog"
-            aria-label="Notifications"
-            className="absolute right-0 top-[calc(100%+10px)] z-50 w-72 overflow-hidden rounded-2xl border border-[var(--t-border)] bg-[var(--t-surface)] shadow-[0_18px_60px_rgba(0,0,0,0.6)]"
-          >
-            <div className="border-b border-[var(--t-border)] px-4 py-3">
-              <p className="text-sm font-semibold text-white">Notifications</p>
-            </div>
-            <div className="flex flex-col items-center gap-2 px-4 py-7 text-center">
-              <span className="grid h-10 w-10 place-items-center rounded-full bg-[var(--t-surface-2)] text-[var(--t-muted)]">
-                <BellIcon className="h-5 w-5" />
-              </span>
-              <p className="text-sm text-[var(--t-muted)]">You&apos;re all caught up.</p>
-            </div>
-          </div>
-        )}
-      </div>
+      <button
+        type="button"
+        aria-label="Wallet"
+        aria-haspopup="dialog"
+        aria-expanded={walletOpen}
+        onClick={() => setWalletOpen((open) => !open)}
+        className={iconButton}
+      >
+        <WalletIcon className="h-[21px] w-[21px]" />
+      </button>
 
       <div className="relative">
         <button

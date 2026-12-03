@@ -9,8 +9,10 @@ import { AuthTrigger } from '@/components/auth/auth-trigger'
 import { openChat } from '@/components/chat/chat-events'
 import { openSettings } from '@/components/settings/settings-events'
 import {
+  BellIcon,
   CasinoIcon,
   ChatIcon,
+  ChevronDownIcon,
   CloseIcon,
   GiftIcon,
   LogoutIcon,
@@ -46,6 +48,7 @@ const cell =
 export function MobileNav({ signedIn }: { signedIn: boolean }) {
   const router = useRouter()
   const [open, setOpen] = useState(false)
+  const [notificationsOpen, setNotificationsOpen] = useState(false)
   const [signingOut, setSigningOut] = useState(false)
 
   useEffect(() => {
@@ -144,6 +147,30 @@ export function MobileNav({ signedIn }: { signedIn: boolean }) {
                     {label}
                   </Link>
                 ))}
+
+                <button
+                  type="button"
+                  aria-expanded={notificationsOpen}
+                  onClick={() => setNotificationsOpen((value) => !value)}
+                  className="flex w-full cursor-pointer items-center gap-3 rounded-xl px-3 py-2.5 text-left text-sm font-medium text-white transition hover:bg-[var(--t-surface-2)]"
+                >
+                  <BellIcon className="h-5 w-5 text-[var(--t-muted)]" />
+                  Notifications
+                  <ChevronDownIcon
+                    className={`ml-auto h-4 w-4 text-[var(--t-muted)] transition-transform ${
+                      notificationsOpen ? 'rotate-180' : ''
+                    }`}
+                  />
+                </button>
+
+                {notificationsOpen && (
+                  <div className="flex flex-col items-center gap-2 rounded-xl bg-[var(--t-surface-2)]/60 px-3 py-5 text-center">
+                    <span className="grid h-9 w-9 place-items-center rounded-full bg-[var(--t-surface-2)] text-[var(--t-muted)]">
+                      <BellIcon className="h-4 w-4" />
+                    </span>
+                    <p className="text-xs text-[var(--t-muted)]">You&apos;re all caught up.</p>
+                  </div>
+                )}
               </div>
 
               <div className="mt-auto space-y-1 border-t border-[var(--t-border)] pt-3">

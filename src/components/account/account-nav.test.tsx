@@ -32,6 +32,14 @@ describe('AccountNav', () => {
     expect(screen.getByRole('menuitem', { name: 'Profile' })).toHaveAttribute('href', '/profile')
   })
 
+  it('opens the wallet dialog from the wallet icon', () => {
+    render(<AccountNav {...props} />)
+
+    fireEvent.click(screen.getByLabelText('Wallet'))
+
+    expect(screen.getByRole('dialog', { name: 'Wallet' })).toBeInTheDocument()
+  })
+
   it('opens the wallet dialog from the profile menu', () => {
     render(<AccountNav {...props} />)
 
