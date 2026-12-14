@@ -256,16 +256,8 @@ export async function getAddressHistory(address: string): Promise<ElectrumHistor
   )
 }
 
-export async function getAddressUtxos(address: string): Promise<ElectrumUtxo[]> {
-  const scripthash = addressToScripthash(address)
-  const utxos = await withElectrum((client) =>
-    client.request<RawElectrumUtxo[]>('blockchain.scripthash.listunspent', [
-      scripthash,
-      'include_tokens',
-    ]),
-  )
-
-  return utxos.map((utxo) => ({
+function toElectrumUtxo(utxo: RawElectrumUtxo): ElectrumUtxo {
+  return {
     tx_hash: utxo.tx_hash,
     tx_pos: utxo.tx_pos,
     height: utxo.height,
@@ -277,7 +269,44 @@ export async function getAddressUtxos(address: string): Promise<ElectrumUtxo[]> 
           nft: utxo.token_data.nft,
         }
       : undefined,
-  }))
+  }
+}
+
+export async function getAddressUtxos(address: string): Promise<ElectrumUtxo[]> {
+  const scripthash = addressToScripthash(address)
+  const utxos = await withElectrum((client) =>
+    client.request<RawElectrumUtxo[]>('blockchain.scripthash.listunspent', [
+      scripthash,
+      'include_tokens',
+    ]),
+  )
+
+  return utxos.map(toElectrumUtxo)
+}
+
+/**
+ * Loads UTXOs for several addresses over one Electrum connection, keyed by
+ * address. Withdrawals need to inspect every platform address, and opening one
+ * socket per address is both slow and hard on the server.
+ */
+export async function getAddressesUtxos(addresses: string[]): Promise<Map<string, ElectrumUtxo[]>> {
+  const unique = [...new Set(addresses)]
+  const result = new Map<string, ElectrumUtxo[]>()
+
+  await withElectrum(async (client) => {
+    const entries = await Promise.all(
+      unique.map(async (address) => {
+        const utxos = await client.request<RawElectrumUtxo[]>('blockchain.scripthash.listunspent', [
+          addressToScripthash(address),
+          'include_tokens',
+        ])
+        return [address, utxos.map(toElectrumUtxo)] as const
+      }),
+    )
+    for (const [address, utxos] of entries) result.set(address, utxos)
+  })
+
+  return result
 }
 
 export async function getTransactionHex(txid: string): Promise<string> {

@@ -1,9 +1,11 @@
 import 'server-only'
 
+import { binToHex, decodeCashAddress, encodeLockingBytecodeP2pkh } from '@bitauth/libauth'
 import { getCauldronPools, prepareBuyTokens, prepareSellTokens } from '@mr-zwets/cauldron-swap-sdk'
 import { ElectrumNetworkProvider } from 'cashscript'
 import type { CauldronActivePool, CauldronNetwork } from '@mr-zwets/cauldron-swap-sdk'
 import { satsToPusdUnits } from '@/lib/pusd'
+import type { ElectrumUtxo } from '@/lib/bch/electrum'
 import { getBchNetwork } from '@/lib/bch/network'
 import { getPusdRate, getPusdTokenId } from '@/lib/pusd-server'
 import { getPlatformTokenAddress, derivePlatformPrivateKey } from './platform-wallet'
@@ -131,6 +133,8 @@ export async function swapPusdToBch(params: {
   platformAddress: string
   derivationIndex: number
   amountPusd: bigint
+  /** Pre-fetched UTXOs; lets the caller exclude unconfirmed deposits. */
+  utxos?: ElectrumUtxo[]
 }): Promise<SellPusdResult> {
   const { platformAddress, derivationIndex, amountPusd } = params
   if (amountPusd <= 0n) throw new SwapError('Swap amount must be positive', 400)
@@ -140,6 +144,20 @@ export async function swapPusdToBch(params: {
   const pools = await poolsFor(tokenId)
   const privateKey = derivePlatformPrivateKey(derivationIndex)
 
+  const decoded = decodeCashAddress(platformAddress)
+  if (typeof decoded === 'string') {
+    privateKey.fill(0)
+    throw new SwapError(`Invalid platform address: ${decoded}`, 400)
+  }
+  const lockingBytecode = binToHex(encodeLockingBytecodeP2pkh(decoded.payload))
+  const userUtxos = params.utxos?.map((utxo) => ({
+    txid: utxo.tx_hash,
+    vout: utxo.tx_pos,
+    satoshis: BigInt(utxo.value),
+    lockingBytecode,
+    token: utxo.token ? { category: utxo.token.category, amount: utxo.token.amount } : undefined,
+  }))
+
   const electrum = new ElectrumNetworkProvider(provider())
   try {
     const prepared = await prepareSellTokens(
@@ -148,7 +166,7 @@ export async function swapPusdToBch(params: {
       tokenAddress,
       privateKey,
       electrum as never,
-      undefined,
+      userUtxos,
       FEE_RATE_SATS_PER_BYTE,
     )
     const transaction = await prepared.transactionBuilder.send()

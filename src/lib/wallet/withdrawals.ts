@@ -13,7 +13,12 @@ import {
 } from '@bitauth/libauth'
 import type { Output, TransactionCommon } from '@bitauth/libauth'
 import { prisma } from '@/lib/db'
-import { broadcastTransaction, getAddressUtxos, type ElectrumUtxo } from '@/lib/bch/electrum'
+import {
+  broadcastTransaction,
+  getAddressUtxos,
+  getAddressesUtxos,
+  type ElectrumUtxo,
+} from '@/lib/bch/electrum'
 import { normalizeCashAddress, toTokenAwareAddress } from '@/lib/bch/address'
 import {
   formatPusdUnits,
@@ -24,12 +29,20 @@ import {
   type PayoutAsset,
 } from '@/lib/pusd'
 import { getPusdDustSats, getPusdTokenId, getPusdRate, type PusdRate } from '@/lib/pusd-server'
-import { derivePlatformPrivateKey } from './platform-wallet'
+import { derivePlatformAddress, derivePlatformPrivateKey } from './platform-wallet'
+import { swapPusdToBch } from './swaps'
 
 const DUST_THRESHOLD_SATS = 546n
 const MIN_WITHDRAWAL_SATS = 1_000n
 const SIGNING_SERIALIZATION_TYPE = 0x41 // SIGHASH_ALL | SIGHASH_FORKID
 const TOKEN_PREFIX_OVERHEAD_BYTES = 41
+/**
+ * Index 0 is reserved for the platform change wallet. User deposit addresses
+ * are allocated from a sequence that starts at 1, so no user can receive it.
+ */
+export const PLATFORM_CHANGE_WALLET_INDEX = 0
+/** Upper bound on other platform addresses scanned for a withdrawal. */
+const MAX_SOURCE_WALLETS = 100
 
 export class WithdrawalError extends Error {
   readonly status: number
@@ -87,6 +100,103 @@ function estimateTokenTransactionFee(inputCount: number, tokenOutputCount: numbe
   return BigInt(Math.ceil(size * 1) + 100)
 }
 
+export type PlatformSource = {
+  address: string
+  derivationIndex: number
+  utxos: ElectrumUtxo[]
+  /** The withdrawing user's own deposit address. */
+  isUser?: boolean
+}
+
+type SourcedUtxo = ElectrumUtxo & {
+  address: string
+  derivationIndex: number
+  /** 0 for the withdrawing user's address, 1 for every other platform address. */
+  priority: number
+}
+
+function sourceUtxos(sources: PlatformSource[]): SourcedUtxo[] {
+  return sources.flatMap((source) =>
+    source.utxos.map((utxo) => ({
+      ...utxo,
+      address: source.address,
+      derivationIndex: source.derivationIndex,
+      priority: source.isUser ? 0 : 1,
+    })),
+  )
+}
+
+function isPusdToken(utxo: ElectrumUtxo, tokenId: string): boolean {
+  return Boolean(
+    utxo.token && !utxo.token.nft && utxo.token.category.toLowerCase() === tokenId.toLowerCase(),
+  )
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+/**
+ * Collects UTXOs from the withdrawing user's address, the platform change
+ * wallet, and other platform addresses. The platform custodies every key, so a
+ * withdrawal can be sourced from wherever the funds are — game payouts are
+ * credited in the ledger only, and a winner's own address may not hold the
+ * tokens they won.
+ */
+async function loadPlatformSources(
+  userId: string,
+  wallet: { address: string; derivationIndex: number },
+  allowUnconfirmedTxids: Set<string> = new Set(),
+): Promise<PlatformSource[]> {
+  const changeWallet = derivePlatformAddress(PLATFORM_CHANGE_WALLET_INDEX)
+  const others = await prisma.platformWallet.findMany({
+    where: { userId: { not: userId }, address: { not: changeWallet.address } },
+    orderBy: { derivationIndex: 'asc' },
+    take: MAX_SOURCE_WALLETS,
+    select: { address: true, derivationIndex: true },
+  })
+
+  const addresses = [wallet.address, changeWallet.address, ...others.map((other) => other.address)]
+
+  let utxosByAddress: Map<string, ElectrumUtxo[]>
+  try {
+    utxosByAddress = await getAddressesUtxos(addresses)
+  } catch (error) {
+    throw new WithdrawalError(
+      `Unable to load platform wallet UTXOs: ${error instanceof Error ? error.message : String(error)}`,
+      502,
+    )
+  }
+
+  // Never spend an unconfirmed deposit output that has not been credited yet:
+  // that would use an asset while also creating the matching liability. Change
+  // outputs on the platform change wallet, and swap outputs created moments
+  // ago, are platform-owned and safe to spend.
+  const usable = (utxos: ElectrumUtxo[]) =>
+    utxos.filter((utxo) => utxo.height > 0 || allowUnconfirmedTxids.has(utxo.tx_hash))
+
+  return [
+    {
+      address: wallet.address,
+      derivationIndex: wallet.derivationIndex,
+      utxos: usable(utxosByAddress.get(wallet.address) ?? []),
+      isUser: true,
+    },
+    {
+      address: changeWallet.address,
+      derivationIndex: PLATFORM_CHANGE_WALLET_INDEX,
+      // The change wallet has no deposit rows, so every output there is
+      // platform-owned.
+      utxos: utxosByAddress.get(changeWallet.address) ?? [],
+    },
+    ...others.map((other) => ({
+      address: other.address,
+      derivationIndex: other.derivationIndex,
+      utxos: usable(utxosByAddress.get(other.address) ?? []),
+    })),
+  ]
+}
+
 export type BuiltWithdrawal = {
   rawTransactionHex: string
   feeSats: bigint
@@ -95,8 +205,9 @@ export type BuiltWithdrawal = {
 }
 
 /**
- * Builds and signs a P2PKH BCH withdrawal from the user's HD platform address.
- * The private key is derived in memory and is not returned.
+ * Builds and signs a P2PKH BCH withdrawal. Funds are selected across the
+ * supplied platform sources; every input is signed with the key for the address
+ * that owns it. The private keys are derived in memory and are not returned.
  */
 export async function buildSignedWithdrawal(params: {
   platformAddress: string
@@ -104,30 +215,39 @@ export async function buildSignedWithdrawal(params: {
   toAddress: string
   amountSats: bigint
   utxos?: ElectrumUtxo[]
+  sources?: PlatformSource[]
+  changeAddress?: string
 }): Promise<BuiltWithdrawal> {
   const { platformAddress, derivationIndex, toAddress, amountSats } = params
   if (amountSats < MIN_WITHDRAWAL_SATS) {
     throw new WithdrawalError(`Minimum BCH withdrawal is ${MIN_WITHDRAWAL_SATS} sats`)
   }
 
-  const platformLocking = p2pkhLockingBytecode(platformAddress)
   const destinationLocking = p2pkhLockingBytecode(toAddress)
-  const utxos =
-    params.utxos ??
-    (await getAddressUtxos(platformAddress).catch((error: unknown) => {
-      throw new WithdrawalError(
-        `Unable to load platform wallet UTXOs: ${error instanceof Error ? error.message : String(error)}`,
-        502,
-      )
-    }))
+  const all: SourcedUtxo[] = params.sources
+    ? sourceUtxos(params.sources)
+    : (
+        params.utxos ??
+        (await getAddressUtxos(platformAddress).catch((error: unknown) => {
+          throw new WithdrawalError(
+            `Unable to load platform wallet UTXOs: ${error instanceof Error ? error.message : String(error)}`,
+            502,
+          )
+        }))
+      ).map((utxo) => ({
+        ...utxo,
+        address: platformAddress,
+        derivationIndex,
+        priority: 0,
+      }))
 
-  const spendable = utxos.filter((utxo) => !utxo.token)
+  const spendable = all.filter((utxo) => !utxo.token)
   if (spendable.length === 0) {
     throw new WithdrawalError('The platform wallet has no spendable BCH outputs yet', 409)
   }
 
   const sorted = [...spendable].sort((a, b) => b.value - a.value)
-  const selected: ElectrumUtxo[] = []
+  const selected: SourcedUtxo[] = []
   let inputSats = 0n
   let feeSats = getWithdrawalFeeSats()
 
@@ -154,13 +274,14 @@ export async function buildSignedWithdrawal(params: {
     changeSats = 0n
   }
 
+  const changeLocking = p2pkhLockingBytecode(params.changeAddress ?? platformAddress)
   const outputs: Output[] = [{ lockingBytecode: destinationLocking, valueSatoshis: amountSats }]
   if (changeSats >= DUST_THRESHOLD_SATS) {
-    outputs.push({ lockingBytecode: platformLocking, valueSatoshis: changeSats })
+    outputs.push({ lockingBytecode: changeLocking, valueSatoshis: changeSats })
   }
 
   const sourceOutputs: Output[] = selected.map((utxo) => ({
-    lockingBytecode: platformLocking,
+    lockingBytecode: p2pkhLockingBytecode(utxo.address),
     valueSatoshis: BigInt(utxo.value),
   }))
 
@@ -179,7 +300,7 @@ export async function buildSignedWithdrawal(params: {
   await signP2pkhInputs({
     transaction,
     sourceOutputs,
-    derivationIndex,
+    derivationIndexes: selected.map((utxo) => utxo.derivationIndex),
   })
 
   return {
@@ -197,7 +318,8 @@ export type BuiltTokenWithdrawal = BuiltWithdrawal & {
 
 /**
  * Builds and signs a PUSD CashToken withdrawal. Token outputs need BCH dust, so
- * the builder tops up the fee/dust from non-token UTXOs at the same address.
+ * the builder tops up the fee/dust from non-token UTXOs. Sources may span
+ * several platform addresses; token change returns to `changeAddress`.
  */
 export async function buildSignedTokenWithdrawal(params: {
   platformAddress: string
@@ -206,31 +328,38 @@ export async function buildSignedTokenWithdrawal(params: {
   amountPusd: bigint
   tokenId: string
   utxos?: ElectrumUtxo[]
+  sources?: PlatformSource[]
+  changeAddress?: string
 }): Promise<BuiltTokenWithdrawal> {
   const { platformAddress, derivationIndex, toAddress, amountPusd, tokenId } = params
   if (amountPusd <= 0n) throw new WithdrawalError('Withdrawal amount must be positive')
 
-  const platformLocking = p2pkhLockingBytecode(platformAddress)
   const destinationLocking = p2pkhLockingBytecode(toAddress)
-  const utxos =
-    params.utxos ??
-    (await getAddressUtxos(platformAddress).catch((error: unknown) => {
-      throw new WithdrawalError(
-        `Unable to load platform wallet UTXOs: ${error instanceof Error ? error.message : String(error)}`,
-        502,
-      )
-    }))
+  const all: SourcedUtxo[] = params.sources
+    ? sourceUtxos(params.sources)
+    : (
+        params.utxos ??
+        (await getAddressUtxos(platformAddress).catch((error: unknown) => {
+          throw new WithdrawalError(
+            `Unable to load platform wallet UTXOs: ${error instanceof Error ? error.message : String(error)}`,
+            502,
+          )
+        }))
+      ).map((utxo) => ({
+        ...utxo,
+        address: platformAddress,
+        derivationIndex,
+        priority: 0,
+      }))
 
-  const tokenUtxos = utxos
-    .filter(
-      (utxo) =>
-        utxo.token &&
-        !utxo.token.nft &&
-        utxo.token.category.toLowerCase() === tokenId.toLowerCase(),
-    )
-    .sort((a, b) => Number((b.token?.amount ?? 0n) - (a.token?.amount ?? 0n)))
+  const tokenUtxos = all
+    .filter((utxo) => isPusdToken(utxo, tokenId))
+    .sort((a, b) => {
+      if (a.priority !== b.priority) return a.priority - b.priority
+      return Number((b.token?.amount ?? 0n) - (a.token?.amount ?? 0n))
+    })
 
-  const selected: ElectrumUtxo[] = []
+  const selected: SourcedUtxo[] = []
   let tokenInputAmount = 0n
   for (const utxo of tokenUtxos) {
     selected.push(utxo)
@@ -247,9 +376,9 @@ export async function buildSignedTokenWithdrawal(params: {
 
   let inputSats = selected.reduce((sum, utxo) => sum + BigInt(utxo.value), 0n)
   let feeSats = estimateTokenTransactionFee(selected.length, tokenOutputCount)
-  const bchUtxos = utxos.filter((utxo) => !utxo.token).sort((a, b) => b.value - a.value)
+  const bchUtxos = all.filter((utxo) => !utxo.token).sort((a, b) => b.value - a.value)
 
-  // Top up dust + miner fee from plain BCH outputs at the same address.
+  // Top up token-output dust and the miner fee from plain BCH outputs.
   for (const utxo of bchUtxos) {
     if (inputSats >= BigInt(tokenOutputCount) * dust + feeSats) break
     selected.push(utxo)
@@ -268,6 +397,7 @@ export async function buildSignedTokenWithdrawal(params: {
     changeSats = 0n
   }
 
+  const changeLocking = p2pkhLockingBytecode(params.changeAddress ?? platformAddress)
   const category = hexToBin(tokenId)
   const outputs: Output[] = [
     {
@@ -278,17 +408,17 @@ export async function buildSignedTokenWithdrawal(params: {
   ]
   if (tokenChangeAmount > 0n) {
     outputs.push({
-      lockingBytecode: platformLocking,
+      lockingBytecode: changeLocking,
       valueSatoshis: dust,
       token: { category, amount: tokenChangeAmount },
     })
   }
   if (changeSats >= DUST_THRESHOLD_SATS) {
-    outputs.push({ lockingBytecode: platformLocking, valueSatoshis: changeSats })
+    outputs.push({ lockingBytecode: changeLocking, valueSatoshis: changeSats })
   }
 
   const sourceOutputs: Output[] = selected.map((utxo) => ({
-    lockingBytecode: platformLocking,
+    lockingBytecode: p2pkhLockingBytecode(utxo.address),
     valueSatoshis: BigInt(utxo.value),
     token: utxo.token
       ? {
@@ -310,7 +440,11 @@ export async function buildSignedTokenWithdrawal(params: {
     locktime: 0,
   }
 
-  await signP2pkhInputs({ transaction, sourceOutputs, derivationIndex })
+  await signP2pkhInputs({
+    transaction,
+    sourceOutputs,
+    derivationIndexes: selected.map((utxo) => utxo.derivationIndex),
+  })
 
   return {
     rawTransactionHex: binToHex(encodeTransactionBch(transaction)),
@@ -325,20 +459,34 @@ export async function buildSignedTokenWithdrawal(params: {
 async function signP2pkhInputs(params: {
   transaction: TransactionCommon
   sourceOutputs: Output[]
-  derivationIndex: number
+  derivationIndex?: number
+  derivationIndexes?: number[]
 }): Promise<void> {
-  const { transaction, sourceOutputs, derivationIndex } = params
-  const privateKey = derivePlatformPrivateKey(derivationIndex)
-  try {
-    const secp = await instantiateSecp256k1()
-    const publicKey = secp.derivePublicKeyCompressed(privateKey)
-    if (typeof publicKey === 'string') {
-      throw new WithdrawalError('Unable to derive platform wallet public key', 500)
+  const { transaction, sourceOutputs } = params
+  const indexes =
+    params.derivationIndexes ??
+    transaction.inputs.map(() => {
+      if (params.derivationIndex === undefined) {
+        throw new WithdrawalError('Missing platform wallet derivation index', 500)
+      }
+      return params.derivationIndex
+    })
+  const secp = await instantiateSecp256k1()
+
+  transaction.inputs.forEach((input, inputIndex) => {
+    const sourceOutput = sourceOutputs[inputIndex]
+    const index = indexes[inputIndex]
+    if (!sourceOutput || index === undefined) {
+      throw new WithdrawalError('Missing source output', 500)
     }
 
-    transaction.inputs.forEach((input, inputIndex) => {
-      const sourceOutput = sourceOutputs[inputIndex]
-      if (!sourceOutput) throw new WithdrawalError('Missing source output', 500)
+    // Sign each input with the key for the address that owns it.
+    const privateKey = derivePlatformPrivateKey(index)
+    try {
+      const publicKey = secp.derivePublicKeyCompressed(privateKey)
+      if (typeof publicKey === 'string') {
+        throw new WithdrawalError('Unable to derive platform wallet public key', 500)
+      }
 
       const preimage = generateSigningSerializationBch(
         { inputIndex, sourceOutputs, transaction },
@@ -360,10 +508,61 @@ async function signP2pkhInputs(params: {
         ...encodeDataPush(signatureWithType),
         ...encodeDataPush(publicKey),
       ])
+    } finally {
+      // Best-effort wipe of the temporary signing key.
+      privateKey.fill(0)
+    }
+  })
+}
+
+/**
+ * Sells PUSD for BCH to fund a BCH payout. The sale is sent from the addresses
+ * that hold the tokens, so the proceeds land back on those addresses and the
+ * BCH withdrawal builder can spend them. Partial swaps are recorded as they
+ * happen; a failure after a broadcast must never refund the user's PUSD.
+ */
+async function swapPusdForBchPayout(params: {
+  sources: PlatformSource[]
+  amountPusd: bigint
+  swapTxids: string[]
+  onSwap?: () => Promise<void>
+}): Promise<void> {
+  const tokenId = getPusdTokenId()
+  const candidates = params.sources
+    .map((source) => ({
+      source,
+      pusd: source.utxos
+        .filter((utxo) => isPusdToken(utxo, tokenId))
+        .reduce((sum, utxo) => sum + (utxo.token?.amount ?? 0n), 0n),
+    }))
+    .filter((candidate) => candidate.pusd > 0n)
+    .sort((a, b) => {
+      if (Boolean(a.source.isUser) !== Boolean(b.source.isUser)) {
+        return a.source.isUser ? -1 : 1
+      }
+      return Number(b.pusd - a.pusd)
     })
-  } finally {
-    // Best-effort wipe of the temporary signing key.
-    privateKey.fill(0)
+
+  let remaining = params.amountPusd
+  for (const candidate of candidates) {
+    if (remaining <= 0n) return
+    const sell = remaining < candidate.pusd ? remaining : candidate.pusd
+    const result = await swapPusdToBch({
+      platformAddress: candidate.source.address,
+      derivationIndex: candidate.source.derivationIndex,
+      amountPusd: sell,
+      utxos: candidate.source.utxos,
+    })
+    params.swapTxids.push(result.txid)
+    if (params.onSwap) await params.onSwap()
+    remaining -= sell
+  }
+
+  if (remaining > 0n) {
+    throw new WithdrawalError(
+      'The platform wallet does not have enough PUSD to fund the BCH payout',
+      409,
+    )
   }
 }
 
@@ -422,6 +621,7 @@ export async function withdraw(params: WithdrawalRequest): Promise<WithdrawalRes
   const feePusd = getWithdrawalFeePusd(rate)
   const totalPusd = amountPusd + feePusd
   const tokenId = getPusdTokenId()
+  const changeAddress = derivePlatformAddress(PLATFORM_CHANGE_WALLET_INDEX).address
 
   const withdrawal = await prisma.$transaction(async (tx) => {
     const reserved = await tx.user.updateMany({
@@ -449,15 +649,19 @@ export async function withdraw(params: WithdrawalRequest): Promise<WithdrawalRes
   // Set as soon as the transaction is on the network. The reservation must not
   // be refunded after this point, even if recording the withdrawal fails.
   let broadcastTxid: string | null = null
+  const swapTxids: string[] = []
 
   try {
     if (payoutAsset === 'PUSD') {
+      const sources = await loadPlatformSources(userId, wallet)
       const built = await buildSignedTokenWithdrawal({
+        sources,
         platformAddress: wallet.address,
         derivationIndex: wallet.derivationIndex,
         toAddress: toTokenAwareAddress(payoutAddress),
         amountPusd,
         tokenId,
+        changeAddress,
       })
       broadcastTxid = await broadcastTransaction(built.rawTransactionHex)
       return await finalizeWithdrawal({
@@ -470,6 +674,7 @@ export async function withdraw(params: WithdrawalRequest): Promise<WithdrawalRes
         amountSats: 0n,
         feeSats: built.feeSats,
         totalPusd,
+        swapTxid: null,
       })
     }
 
@@ -478,12 +683,60 @@ export async function withdraw(params: WithdrawalRequest): Promise<WithdrawalRes
       throw new WithdrawalError(`Minimum BCH withdrawal is ${MIN_WITHDRAWAL_SATS} sats`)
     }
 
-    const built = await buildSignedWithdrawal({
-      platformAddress: wallet.address,
-      derivationIndex: wallet.derivationIndex,
-      toAddress: payoutAddress,
-      amountSats,
-    })
+    let sources = await loadPlatformSources(userId, wallet)
+    let built: BuiltWithdrawal | null = null
+    try {
+      built = await buildSignedWithdrawal({
+        sources,
+        platformAddress: wallet.address,
+        derivationIndex: wallet.derivationIndex,
+        toAddress: payoutAddress,
+        amountSats,
+        changeAddress,
+      })
+    } catch (error) {
+      if (!(error instanceof WithdrawalError) || error.status !== 409) throw error
+
+      // Deposits are held as PUSD, so a native-BCH payout has to sell PUSD
+      // first. Persist partial swaps so a later failure never refunds sold
+      // funds to the user.
+      await swapPusdForBchPayout({
+        sources,
+        amountPusd: totalPusd,
+        swapTxids,
+        onSwap: async () => {
+          await prisma.withdrawal.update({
+            where: { id: withdrawal.id },
+            data: { swapTxid: swapTxids.join(',') },
+          })
+        },
+      })
+
+      let lastError: unknown = error
+      for (let attempt = 0; attempt < 6 && !built; attempt += 1) {
+        // Swap outputs are in the mempool; give the indexer a moment to see
+        // them before rebuilding the payout.
+        await sleep(attempt === 0 ? 250 : 1_200)
+        sources = await loadPlatformSources(userId, wallet, new Set(swapTxids))
+        try {
+          built = await buildSignedWithdrawal({
+            sources,
+            platformAddress: wallet.address,
+            derivationIndex: wallet.derivationIndex,
+            toAddress: payoutAddress,
+            amountSats,
+            changeAddress,
+          })
+        } catch (retryError) {
+          lastError = retryError
+          if (!(retryError instanceof WithdrawalError) || retryError.status !== 409) {
+            throw retryError
+          }
+        }
+      }
+      if (!built) throw lastError
+    }
+
     broadcastTxid = await broadcastTransaction(built.rawTransactionHex)
     return await finalizeWithdrawal({
       withdrawalId: withdrawal.id,
@@ -495,14 +748,36 @@ export async function withdraw(params: WithdrawalRequest): Promise<WithdrawalRes
       amountSats,
       feeSats: built.feeSats,
       totalPusd,
+      swapTxid: swapTxids.length > 0 ? swapTxids.join(',') : null,
     })
   } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+
     if (broadcastTxid) {
       // The payout left the platform. `finalizeWithdrawal` already recorded
       // the broadcast and the error; never refund in this case.
       if (error instanceof WithdrawalError) throw error
       throw new WithdrawalError(
         `Transaction ${broadcastTxid} was broadcast but could not be recorded. Contact support.`,
+        500,
+      )
+    }
+
+    if (swapTxids.length > 0) {
+      // The PUSD was already sold. Refunding now would re-credit the user while
+      // the platform holds the swapped BCH, so keep the debit and surface the
+      // swap txids for support.
+      await prisma.withdrawal.update({
+        where: { id: withdrawal.id },
+        data: {
+          status: 'FAILED',
+          swapTxid: swapTxids.join(','),
+          error: message,
+        },
+      })
+      if (error instanceof WithdrawalError) throw error
+      throw new WithdrawalError(
+        `PUSD was swapped to BCH (${swapTxids.join(', ')}) but the payout could not be broadcast. Contact support.`,
         500,
       )
     }
@@ -518,16 +793,13 @@ export async function withdraw(params: WithdrawalRequest): Promise<WithdrawalRes
         where: { id: withdrawal.id },
         data: {
           status: 'FAILED',
-          error: error instanceof Error ? error.message : String(error),
+          error: message,
         },
       })
     })
 
     if (error instanceof WithdrawalError) throw error
-    throw new WithdrawalError(
-      `Withdrawal failed: ${error instanceof Error ? error.message : String(error)}`,
-      502,
-    )
+    throw new WithdrawalError(`Withdrawal failed: ${message}`, 502)
   }
 }
 
@@ -541,6 +813,7 @@ async function finalizeWithdrawal(params: {
   amountSats: bigint
   feeSats: bigint
   totalPusd: bigint
+  swapTxid?: string | null
 }): Promise<WithdrawalResult> {
   const {
     withdrawalId,
@@ -552,6 +825,7 @@ async function finalizeWithdrawal(params: {
     amountSats,
     feeSats,
     totalPusd,
+    swapTxid,
   } = params
 
   // The transaction is now on the network. Never refund the reservation from
@@ -560,7 +834,7 @@ async function finalizeWithdrawal(params: {
     const updated = await prisma.$transaction(async (tx) => {
       const broadcast = await tx.withdrawal.update({
         where: { id: withdrawalId },
-        data: { status: 'BROADCAST', txid, amountSats, feeSats },
+        data: { status: 'BROADCAST', txid, amountSats, feeSats, swapTxid: swapTxid ?? null },
       })
 
       const account = await tx.user.findUniqueOrThrow({
@@ -607,6 +881,7 @@ async function finalizeWithdrawal(params: {
           txid,
           amountSats,
           feeSats,
+          swapTxid: swapTxid ?? null,
           error: error instanceof Error ? error.message : String(error),
         },
       })

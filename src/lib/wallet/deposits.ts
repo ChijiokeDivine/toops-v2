@@ -43,6 +43,15 @@ function outpointKey(txid: string, vout: number): string {
   return `${txid}:${vout}`
 }
 
+/** Adds a txid, or a comma-separated list of txids, to an exclusion set. */
+function addTxids(target: Set<string>, value: string | null | undefined): void {
+  if (!value) return
+  for (const txid of value.split(',')) {
+    const trimmed = txid.trim()
+    if (trimmed) target.add(trimmed)
+  }
+}
+
 function errorMessage(error: unknown): string {
   const message = error instanceof Error ? error.message : String(error)
   // Broadcast failures from the Cauldron SDK append a full Bitauth debug URI on
@@ -167,10 +176,7 @@ type Settlement = {
  * native BCH is swapped through Cauldron, falling back to the oracle rate when
  * the swap cannot be built (leaving the BCH in the platform reserve).
  */
-async function settleDeposit(
-  deposit: Deposit,
-  context: SettlementContext,
-): Promise<Settlement> {
+async function settleDeposit(deposit: Deposit, context: SettlementContext): Promise<Settlement> {
   const errors: string[] = []
   let amountPusd: bigint
   let swapTxid: string | null = null
@@ -245,7 +251,9 @@ async function settleDeposit(
       vout: deposit.vout,
       height: deposit.height,
       asset,
-      ...(asset === 'PUSD' ? { category: context.tokenId } : { bchUsdPrice: context.rate.bchUsdPrice }),
+      ...(asset === 'PUSD'
+        ? { category: context.tokenId }
+        : { bchUsdPrice: context.rate.bchUsdPrice }),
     },
   })
 
@@ -286,7 +294,7 @@ export async function syncUserDeposits(userId: string): Promise<DepositSyncResul
   const lockingBytecode = p2pkhLockingBytecode(wallet.address)
   const expectedLockingHex = binToHex(lockingBytecode)
 
-  const [history, knownDeposits, withdrawals] = await Promise.all([
+  const [history, knownDeposits, internalWithdrawals, internalSwaps] = await Promise.all([
     getAddressHistory(wallet.address),
     prisma.deposit.findMany({
       where: { address: wallet.address },
@@ -299,9 +307,16 @@ export async function syncUserDeposits(userId: string): Promise<DepositSyncResul
         height: true,
       },
     }),
+    // Withdrawals and their Cauldron swaps can move funds between platform
+    // addresses. Exclude every internal transaction, not just this user's, so
+    // cross-address change is never mistaken for a new deposit.
     prisma.withdrawal.findMany({
-      where: { userId, txid: { not: null } },
-      select: { txid: true },
+      where: { OR: [{ txid: { not: null } }, { swapTxid: { not: null } }] },
+      select: { txid: true, swapTxid: true },
+    }),
+    prisma.deposit.findMany({
+      where: { swapTxid: { not: null } },
+      select: { swapTxid: true },
     }),
   ])
 
@@ -312,14 +327,13 @@ export async function syncUserDeposits(userId: string): Promise<DepositSyncResul
     knownDeposits.map((deposit) => outpointKey(deposit.txid, deposit.vout)),
   )
   const knownTxids = new Set(knownDeposits.map((deposit) => deposit.txid))
-  for (const deposit of knownDeposits) {
-    if (deposit.swapTxid) knownTxids.add(deposit.swapTxid)
+  for (const deposit of knownDeposits) addTxids(knownTxids, deposit.swapTxid)
+  const internalTxids = new Set<string>()
+  for (const withdrawal of internalWithdrawals) {
+    addTxids(internalTxids, withdrawal.txid)
+    addTxids(internalTxids, withdrawal.swapTxid)
   }
-  const outboundTxids = new Set(
-    withdrawals
-      .map((withdrawal) => withdrawal.txid)
-      .filter((txid): txid is string => Boolean(txid)),
-  )
+  for (const swap of internalSwaps) addTxids(internalTxids, swap.swapTxid)
 
   // A deposit row is created while its transaction is still in the mempool and
   // settled later, once it confirms. Refresh stored heights first so a row that
@@ -357,7 +371,7 @@ export async function syncUserDeposits(userId: string): Promise<DepositSyncResul
         outpointKey(binToHex(input.outpointTransactionHash), input.outpointIndex),
       ),
     )
-    if (spendsPlatformOutpoint || outboundTxids.has(item.tx_hash)) continue
+    if (spendsPlatformOutpoint || internalTxids.has(item.tx_hash)) continue
 
     for (let vout = 0; vout < transaction.outputs.length; vout += 1) {
       const output = transaction.outputs[vout]
