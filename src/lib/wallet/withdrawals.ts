@@ -132,6 +132,12 @@ function isPusdToken(utxo: ElectrumUtxo, tokenId: string): boolean {
   )
 }
 
+function pusdBalance(utxos: ElectrumUtxo[], tokenId: string): bigint {
+  return utxos
+    .filter((utxo) => isPusdToken(utxo, tokenId))
+    .reduce((sum, utxo) => sum + (utxo.token?.amount ?? 0n), 0n)
+}
+
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
 }
@@ -520,6 +526,13 @@ async function signP2pkhInputs(params: {
  * that hold the tokens, so the proceeds land back on those addresses and the
  * BCH withdrawal builder can spend them. Partial swaps are recorded as they
  * happen; a failure after a broadcast must never refund the user's PUSD.
+ *
+ * Only one Cauldron sale is made per withdrawal. The Cauldron indexer keeps
+ * reporting a pool's pre-swap UTXO until that swap is mined, so a second
+ * back-to-back sale spends an already-spent pool output and is rejected with
+ * `txn-mempool-conflict`. When no single address holds the full amount, the
+ * PUSD is first gathered onto the platform change wallet in one signed token
+ * transaction and then sold once.
  */
 async function swapPusdForBchPayout(params: {
   sources: PlatformSource[]
@@ -531,9 +544,7 @@ async function swapPusdForBchPayout(params: {
   const candidates = params.sources
     .map((source) => ({
       source,
-      pusd: source.utxos
-        .filter((utxo) => isPusdToken(utxo, tokenId))
-        .reduce((sum, utxo) => sum + (utxo.token?.amount ?? 0n), 0n),
+      pusd: pusdBalance(source.utxos, tokenId),
     }))
     .filter((candidate) => candidate.pusd > 0n)
     .sort((a, b) => {
@@ -543,27 +554,70 @@ async function swapPusdForBchPayout(params: {
       return Number(b.pusd - a.pusd)
     })
 
-  let remaining = params.amountPusd
-  for (const candidate of candidates) {
-    if (remaining <= 0n) return
-    const sell = remaining < candidate.pusd ? remaining : candidate.pusd
-    const result = await swapPusdToBch({
-      platformAddress: candidate.source.address,
-      derivationIndex: candidate.source.derivationIndex,
-      amountPusd: sell,
-      utxos: candidate.source.utxos,
-    })
-    params.swapTxids.push(result.txid)
-    if (params.onSwap) await params.onSwap()
-    remaining -= sell
-  }
-
-  if (remaining > 0n) {
+  const available = candidates.reduce((sum, candidate) => sum + candidate.pusd, 0n)
+  if (available < params.amountPusd) {
     throw new WithdrawalError(
       'The platform wallet does not have enough PUSD to fund the BCH payout',
       409,
     )
   }
+
+  const sell = async (source: PlatformSource, utxos: ElectrumUtxo[]) => {
+    const result = await swapPusdToBch({
+      platformAddress: source.address,
+      derivationIndex: source.derivationIndex,
+      amountPusd: params.amountPusd,
+      utxos,
+    })
+    params.swapTxids.push(result.txid)
+    if (params.onSwap) await params.onSwap()
+  }
+
+  // Prefer the user's own address when it covers the sale, then any other
+  // single address that can. This avoids a second Cauldron swap entirely.
+  const single = candidates.find((candidate) => candidate.pusd >= params.amountPusd)
+  if (single) {
+    await sell(single.source, single.source.utxos)
+    return
+  }
+
+  const change = derivePlatformAddress(PLATFORM_CHANGE_WALLET_INDEX)
+  const changeSource = params.sources.find((source) => source.address === change.address)
+  if (!changeSource) {
+    throw new WithdrawalError('The platform change wallet is unavailable', 500)
+  }
+
+  // Move enough PUSD onto the change wallet. The token change also lands
+  // there, so the whole sale can be sourced from a single address.
+  const consolidation = await buildSignedTokenWithdrawal({
+    sources: params.sources,
+    platformAddress: change.address,
+    derivationIndex: PLATFORM_CHANGE_WALLET_INDEX,
+    toAddress: change.address,
+    amountPusd: params.amountPusd,
+    tokenId,
+    changeAddress: change.address,
+  })
+  const consolidationTxid = await broadcastTransaction(consolidation.rawTransactionHex)
+  params.swapTxids.push(consolidationTxid)
+  if (params.onSwap) await params.onSwap()
+
+  // The consolidated output is unconfirmed; poll briefly for Electrum to
+  // expose it before building the sale.
+  let changeUtxos = await getAddressUtxos(change.address)
+  for (
+    let attempt = 0;
+    attempt < 10 && pusdBalance(changeUtxos, tokenId) < params.amountPusd;
+    attempt += 1
+  ) {
+    await sleep(400)
+    changeUtxos = await getAddressUtxos(change.address)
+  }
+  if (pusdBalance(changeUtxos, tokenId) < params.amountPusd) {
+    throw new WithdrawalError('The PUSD sale is still settling. Retry the withdrawal shortly.', 409)
+  }
+
+  await sell(changeSource, changeUtxos)
 }
 
 export type WithdrawalResult = {
@@ -777,7 +831,7 @@ export async function withdraw(params: WithdrawalRequest): Promise<WithdrawalRes
       })
       if (error instanceof WithdrawalError) throw error
       throw new WithdrawalError(
-        `PUSD was swapped to BCH (${swapTxids.join(', ')}) but the payout could not be broadcast. Contact support.`,
+        `PUSD was converted to BCH (${swapTxids.join(', ')}) but the payout could not be broadcast. Contact support.`,
         500,
       )
     }
